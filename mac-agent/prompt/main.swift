@@ -1,6 +1,13 @@
 import AppKit
 import Foundation
 
+struct PromptOption: Decodable {
+    let index: Int
+    let label: String
+    let short_label: String?
+    let kind: String?
+}
+
 struct PromptInput: Decodable {
     let agent: String?
     let project_name: String?
@@ -9,6 +16,8 @@ struct PromptInput: Decodable {
     let summary: String?
     let risk_level: String?
     let risk_reasons: [String]?
+    let options: [PromptOption]?
+    let default_option: Int?
     let timeout_sec: Int?
     let timeout_action: String?
     let slot: Int?
@@ -17,7 +26,99 @@ struct PromptInput: Decodable {
 struct PromptOutput: Encodable {
     let decision: String
     let reason: String
+    let scope: String?
     let decided_by: String
+}
+
+final class OptionRowView: NSView {
+    let optionIndex: Int
+    var onSelect: ((Int) -> Void)?
+    private let dotLabel: NSTextField
+    private let titleLabel: NSTextField
+    private let detailLabel: NSTextField
+    private var defaultBadge: NSView?
+
+    init(frame: NSRect, option: PromptOption, isDefault: Bool) {
+        self.optionIndex = option.index
+        self.dotLabel = NSTextField(labelWithString: "○")
+        self.titleLabel = NSTextField(labelWithString: "")
+        self.detailLabel = NSTextField(labelWithString: "")
+        super.init(frame: frame)
+
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.masksToBounds = true
+        toolTip = "\(option.index). \(option.label)"
+
+        dotLabel.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+        dotLabel.alignment = .center
+        dotLabel.frame = NSRect(x: 8, y: (frame.height - 18) / 2, width: 16, height: 18)
+        addSubview(dotLabel)
+
+        let shortTitle = (option.short_label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let heading = shortTitle.isEmpty ? "\(option.index). \(option.label)" : "\(option.index). \(shortTitle)"
+
+        var rightPad: CGFloat = 10
+        if isDefault {
+            let badgeLbl = NSTextField(labelWithString: "默认·最大权限")
+            badgeLbl.font = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
+            badgeLbl.textColor = .white
+            badgeLbl.sizeToFit()
+            let bw = badgeLbl.frame.width + 10
+            let bh: CGFloat = 15
+            let badge = NSView(frame: NSRect(x: frame.width - bw - 8, y: frame.height - 18, width: bw, height: bh))
+            badge.wantsLayer = true
+            badge.layer?.cornerRadius = 5
+            badge.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.85).cgColor
+            badgeLbl.frame = NSRect(x: 5, y: 1, width: badgeLbl.frame.width, height: 13)
+            badge.addSubview(badgeLbl)
+            addSubview(badge)
+            defaultBadge = badge
+            rightPad = bw + 14
+        }
+
+        let textX: CGFloat = 28
+        let titleW = max(60, frame.width - textX - rightPad)
+        titleLabel.stringValue = heading
+        titleLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.frame = NSRect(x: textX, y: frame.height - 19, width: titleW, height: 16)
+        addSubview(titleLabel)
+
+        detailLabel.stringValue = option.label
+        detailLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.frame = NSRect(x: textX, y: 4, width: max(60, frame.width - textX - 10), height: 14)
+        addSubview(detailLabel)
+
+        setSelected(false)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setSelected(_ selected: Bool) {
+        if selected {
+            dotLabel.stringValue = "●"
+            dotLabel.textColor = .systemGreen
+            layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.14).cgColor
+            layer?.borderWidth = 1.25
+            layer?.borderColor = NSColor.systemGreen.withAlphaComponent(0.8).cgColor
+        } else {
+            dotLabel.stringValue = "○"
+            dotLabel.textColor = .tertiaryLabelColor
+            layer?.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(0.35).cgColor
+            layer?.borderWidth = 0.5
+            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onSelect?(optionIndex)
+    }
 }
 
 final class FloatingApprovalPanel: NSPanel {
@@ -34,6 +135,7 @@ final class FloatingApprovalPanel: NSPanel {
                     let isEditing = (self.firstResponder === tf.currentEditor() || self.firstResponder === tf)
                     let hitView = self.contentView?.hitTest(event.locationInWindow)
                     let isActionButton = (hitView is NSButton) || (hitView?.superview is NSButton)
+                        || (hitView is OptionRowView) || (hitView?.superview is OptionRowView)
                     if isEditing {
                         self.makeFirstResponder(nil)
                     }
@@ -67,6 +169,11 @@ final class PauseAwareTextField: NSTextField {
 
 final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private let input: PromptInput
+    private let allowOptions: [PromptOption]
+    private let defaultOptionIndex: Int
+    private var selectedOptionIndex: Int
+    private var optionRowViews: [OptionRowView] = []
+    private var allowBtn: NSButton!
     private var panel: FloatingApprovalPanel!
     private var reasonField: PauseAwareTextField!
     private var timerLabel: NSTextField!
@@ -75,13 +182,59 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var sigUsr1Source: DispatchSourceSignal?
     private var sigUsr2Source: DispatchSourceSignal?
     private var globalClickMonitor: Any?
+    private var localKeyMonitor: Any?
     private var paused = false
     private var finished = false
 
     init(input: PromptInput) {
         self.input = input
         self.remainingSec = max(1, input.timeout_sec ?? 30)
+        let filtered = (input.options ?? []).filter { ($0.kind ?? "").lowercased() != "deny" && $0.index > 0 }
+        self.allowOptions = filtered
+        let defIdx = PromptController.resolveDefaultOption(options: filtered, hint: input.default_option ?? 0)
+        self.defaultOptionIndex = defIdx
+        self.selectedOptionIndex = defIdx
         super.init()
+    }
+
+    private static func permissionRank(_ kind: String?) -> Int {
+        switch (kind ?? "").lowercased() {
+        case "persist": return 3
+        case "session": return 2
+        case "allow", "once": return 1
+        default: return 0
+        }
+    }
+
+    private static func resolveDefaultOption(options: [PromptOption], hint: Int) -> Int {
+        if hint > 0, options.contains(where: { $0.index == hint }) {
+            return hint
+        }
+        var bestIdx = 0
+        var bestRank = -1
+        for o in options {
+            let r = permissionRank(o.kind)
+            if r > bestRank || (r == bestRank && o.index > bestIdx) {
+                bestRank = r
+                bestIdx = o.index
+            }
+        }
+        return bestIdx
+    }
+
+    private var hasMultiOptions: Bool {
+        allowOptions.count >= 2
+    }
+
+    private var currentScope: String? {
+        if selectedOptionIndex > 0 {
+            return "opt:\(selectedOptionIndex)"
+        }
+        return nil
+    }
+
+    private var selectedOption: PromptOption? {
+        allowOptions.first(where: { $0.index == selectedOptionIndex })
     }
 
     private var timeoutAction: String {
@@ -92,8 +245,27 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         timeoutAction == "approve"
     }
 
+    private func allowButtonTitle() -> String {
+        if hasMultiOptions, let opt = selectedOption {
+            switch (opt.kind ?? "").lowercased() {
+            case "persist":
+                return "允许·永久(\(opt.index))"
+            case "session":
+                return "允许·会话(\(opt.index))"
+            case "once":
+                return "允许·单次(\(opt.index))"
+            default:
+                return "允许(第\(opt.index)项)"
+            }
+        }
+        return isHighRisk ? "确认允许" : "允许"
+    }
+
     private func formatCountdown(_ sec: Int) -> String {
         if autoApproveOnTimeout {
+            if hasMultiOptions && selectedOptionIndex > 0 {
+                return "\(sec)s 自动第\(selectedOptionIndex)项"
+            }
             return "\(sec)s 自动允许"
         }
         return "\(sec)s"
@@ -110,10 +282,16 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     func show() {
-        let width: CGFloat = 400
+        let width: CGFloat = hasMultiOptions ? 436 : 400
         let hasTaskTitle = !(input.task_title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasReasons = !(input.risk_reasons ?? []).isEmpty
-        var height: CGFloat = 228
+        let optionRowH: CGFloat = 38
+        let optionGap: CGFloat = 5
+        let optionsBlockH: CGFloat = hasMultiOptions
+            ? (18 + CGFloat(allowOptions.count) * optionRowH + CGFloat(max(0, allowOptions.count - 1)) * optionGap + 8)
+            : 0
+
+        var height: CGFloat = 228 + optionsBlockH
         if hasTaskTitle { height += 20 }
         if hasReasons { height += 22 }
 
@@ -152,7 +330,15 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
         panel.contentView = root
         panel.delegate = self
-        buildLayout(in: root, width: width, height: height, hasTaskTitle: hasTaskTitle, hasReasons: hasReasons)
+        buildLayout(
+            in: root,
+            width: width,
+            height: height,
+            hasTaskTitle: hasTaskTitle,
+            hasReasons: hasReasons,
+            optionRowH: optionRowH,
+            optionGap: optionGap
+        )
         panel.trackedTextField = reasonField
         panel.onBlurTextField = { [weak self] in
             self?.setPaused(false, notifyParent: true)
@@ -161,6 +347,17 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         panel.orderFrontRegardless()
         playSubtleSound()
         installPauseSignals()
+        if hasMultiOptions {
+            localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self = self, !self.finished else { return event }
+                let isEditingReason = (self.panel.firstResponder === self.reasonField?.currentEditor() || self.panel.firstResponder === self.reasonField)
+                if !isEditingReason, let chars = event.charactersIgnoringModifiers, let num = Int(chars), self.allowOptions.contains(where: { $0.index == num }) {
+                    self.selectOption(num)
+                    return nil
+                }
+                return event
+            }
+        }
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self = self, !self.finished else { return }
             DispatchQueue.main.async {
@@ -182,17 +379,40 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             if self.remainingSec <= 0 {
                 switch self.timeoutAction {
                 case "approve":
-                    self.finish(decision: "approved", reason: "审批超时，系统自动确认允许", decidedBy: "system_timeout")
+                    self.finish(decision: "approved", reason: "审批超时，系统自动确认允许", scope: self.currentScope, decidedBy: "system_timeout")
                 case "deny":
-                    self.finish(decision: "denied", reason: "审批超时，系统自动拒绝", decidedBy: "system_timeout")
+                    self.finish(decision: "denied", reason: "审批超时，系统自动拒绝", scope: nil, decidedBy: "system_timeout")
                 default:
-                    self.finish(decision: "fallback", reason: "审批超时，已退回电脑端处理", decidedBy: "system_timeout")
+                    self.finish(decision: "fallback", reason: "审批超时，已退回电脑端处理", scope: nil, decidedBy: "system_timeout")
                 }
                 return
             }
             self.timerLabel.stringValue = self.formatCountdown(self.remainingSec)
             self.timerLabel.textColor = self.countdownColor(self.remainingSec)
         }
+    }
+
+    private func selectOption(_ index: Int) {
+        guard allowOptions.contains(where: { $0.index == index }) else { return }
+        selectedOptionIndex = index
+        for row in optionRowViews {
+            row.setSelected(row.optionIndex == index)
+        }
+        updateAllowButtonTitle()
+        if !paused {
+            timerLabel.stringValue = formatCountdown(remainingSec)
+        }
+    }
+
+    private func updateAllowButtonTitle() {
+        guard let btn = allowBtn else { return }
+        btn.attributedTitle = NSAttributedString(
+            string: allowButtonTitle(),
+            attributes: [
+                .foregroundColor: NSColor.white,
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+            ]
+        )
     }
 
     private func installPauseSignals() {
@@ -223,7 +443,6 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             timerLabel.stringValue = "已暂停 (\(remainingSec)s)"
             timerLabel.textColor = .systemBlue
         } else {
-            // Resume from the exact paused remainingSec (never restart full timeout)
             timerLabel.stringValue = formatCountdown(remainingSec)
             timerLabel.textColor = countdownColor(remainingSec)
         }
@@ -251,7 +470,15 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         (input.risk_level ?? "").lowercased() == "high"
     }
 
-    private func buildLayout(in root: NSView, width: CGFloat, height: CGFloat, hasTaskTitle: Bool, hasReasons: Bool) {
+    private func buildLayout(
+        in root: NSView,
+        width: CGFloat,
+        height: CGFloat,
+        hasTaskTitle: Bool,
+        hasReasons: Bool,
+        optionRowH: CGFloat,
+        optionGap: CGFloat
+    ) {
         let pad: CGFloat = 14
         let innerW = width - pad * 2
         var curY = height - pad
@@ -279,7 +506,7 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         closeBtn.frame = NSRect(x: width - pad - 20, y: curY, width: 20, height: 22)
         root.addSubview(closeBtn)
 
-        let timerW: CGFloat = 104
+        let timerW: CGFloat = 118
         timerLabel = NSTextField(labelWithString: formatCountdown(remainingSec))
         timerLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
         timerLabel.textColor = countdownColor(remainingSec)
@@ -349,6 +576,38 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             root.addSubview(rLabel)
         }
 
+        // 4.5 Selectable AGY authorization options (defaulting to highest permission option)
+        if hasMultiOptions {
+            curY -= 8
+            curY -= 16
+            let optHeader = NSTextField(labelWithString: "选择授权选项（默认最大权限，可点击切换）：")
+            optHeader.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+            optHeader.textColor = .secondaryLabelColor
+            optHeader.frame = NSRect(x: pad, y: curY, width: innerW, height: 15)
+            root.addSubview(optHeader)
+
+            optionRowViews.removeAll()
+            for (idx, opt) in allowOptions.enumerated() {
+                if idx > 0 {
+                    curY -= optionGap
+                } else {
+                    curY -= 2
+                }
+                curY -= optionRowH
+                let row = OptionRowView(
+                    frame: NSRect(x: pad, y: curY, width: innerW, height: optionRowH),
+                    option: opt,
+                    isDefault: opt.index == defaultOptionIndex
+                )
+                row.setSelected(opt.index == selectedOptionIndex)
+                row.onSelect = { [weak self] chosen in
+                    self?.selectOption(chosen)
+                }
+                root.addSubview(row)
+                optionRowViews.append(row)
+            }
+        }
+
         // 5. Optional deny reason input
         curY -= 10
         let inputH: CGFloat = 26
@@ -370,27 +629,28 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         let btnH: CGFloat = 32
         curY -= btnH
         let spacing: CGFloat = 8
-        let btnW = (innerW - spacing * 2) / 3.0
+        let allowBtnW: CGFloat = hasMultiOptions ? (innerW - spacing * 2) * 0.44 : (innerW - spacing * 2) / 3.0
+        let otherBtnW: CGFloat = hasMultiOptions ? (innerW - spacing * 2 - allowBtnW) / 2.0 : allowBtnW
 
-        let allowBtn = makeActionButton(
-            title: isHighRisk ? "确认允许" : "允许",
+        allowBtn = makeActionButton(
+            title: allowButtonTitle(),
             bg: NSColor.systemGreen,
             fg: .white,
-            frame: NSRect(x: pad, y: curY, width: btnW, height: btnH),
+            frame: NSRect(x: pad, y: curY, width: allowBtnW, height: btnH),
             action: #selector(onApprove)
         )
         let denyBtn = makeActionButton(
             title: "拒绝",
             bg: NSColor.systemRed,
             fg: .white,
-            frame: NSRect(x: pad + btnW + spacing, y: curY, width: btnW, height: btnH),
+            frame: NSRect(x: pad + allowBtnW + spacing, y: curY, width: otherBtnW, height: btnH),
             action: #selector(onDeny)
         )
         let fbBtn = makeActionButton(
             title: "退回终端",
             bg: NSColor.controlColor,
             fg: .labelColor,
-            frame: NSRect(x: pad + (btnW + spacing) * 2, y: curY, width: btnW, height: btnH),
+            frame: NSRect(x: pad + allowBtnW + otherBtnW + spacing * 2, y: curY, width: otherBtnW, height: btnH),
             action: #selector(onFallback)
         )
 
@@ -427,7 +687,7 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             string: title,
             attributes: [
                 .foregroundColor: fg,
-                .font: NSFont.systemFont(ofSize: 13, weight: .semibold)
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold)
             ]
         )
         btn.attributedTitle = attr
@@ -489,25 +749,33 @@ final class PromptController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     @objc private func onApprove() {
-        finish(decision: "approved", reason: "", decidedBy: "mac_local")
+        finish(decision: "approved", reason: "", scope: currentScope, decidedBy: "mac_local")
     }
 
     @objc private func onDeny() {
         let r = reasonField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        finish(decision: "denied", reason: r, decidedBy: "mac_local")
+        finish(decision: "denied", reason: r, scope: nil, decidedBy: "mac_local")
     }
 
     @objc private func onFallback() {
-        finish(decision: "fallback", reason: "电脑端选择退回终端处理", decidedBy: "mac_local")
+        finish(decision: "fallback", reason: "电脑端选择退回终端处理", scope: nil, decidedBy: "mac_local")
     }
 
-    private func finish(decision: String, reason: String, decidedBy: String = "mac_local") {
+    private func finish(decision: String, reason: String, scope: String? = nil, decidedBy: String = "mac_local") {
         guard !finished else { return }
         finished = true
         countdownTimer?.invalidate()
+        if let m = localKeyMonitor {
+            NSEvent.removeMonitor(m)
+            localKeyMonitor = nil
+        }
+        if let m = globalClickMonitor {
+            NSEvent.removeMonitor(m)
+            globalClickMonitor = nil
+        }
         panel?.orderOut(nil)
 
-        let out = PromptOutput(decision: decision, reason: reason, decided_by: decidedBy)
+        let out = PromptOutput(decision: decision, reason: reason, scope: scope, decided_by: decidedBy)
         if let data = try? JSONEncoder().encode(out), let str = String(data: data, encoding: .utf8) {
             FileHandle.standardOutput.write((str + "\n").data(using: .utf8)!)
         }
@@ -532,6 +800,8 @@ if let decoded = try? JSONDecoder().decode(PromptInput.self, from: rawInput) {
         summary: "请求执行操作",
         risk_level: "low",
         risk_reasons: nil,
+        options: nil,
+        default_option: nil,
         timeout_sec: 30,
         timeout_action: "approve",
         slot: 0

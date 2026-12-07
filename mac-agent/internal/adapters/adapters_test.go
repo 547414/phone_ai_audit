@@ -42,7 +42,40 @@ func TestCodexPermissionNoInterrupt(t *testing.T) {
 	}
 }
 
-func TestAgyPreToolUseFilteringAndDecisions(t *testing.T) {
+func TestAgyPreToolUseDelegatesApprovalsByDefault(t *testing.T) {
+	// Default behavior: PreToolUse NEVER preemptively pops up approval dialogs for AGY,
+	// so AGY's own auto-mode classifier & settings.json allowlist decide without false positives.
+	cases := []string{
+		`{"conversationId":"g1","cwd":"/tmp/demo","workspacePaths":["/tmp/demo"],"toolCall":{"name":"run_command","args":{"CommandLine":"ssh demo-app-server 'ls -la /data'","BypassSandbox":true}}}`,
+		`{"conversationId":"g1","cwd":"/tmp/demo","workspacePaths":["/tmp/demo"],"toolCall":{"name":"run_command","args":{"CommandLine":"curl https://example.com","BypassSandbox":true}}}`,
+		`{"conversationId":"g1","cwd":"/tmp/demo","workspacePaths":["/tmp/demo"],"toolCall":{"name":"run_command","args":{"CommandLine":"rm -rf build/","BypassSandbox":false}}}`,
+		`{"conversationId":"g1","cwd":"/tmp/demo","workspacePaths":["/tmp/demo"],"toolCall":{"name":"read_file","args":{"Path":"/tmp/demo/.env"}}}`,
+		`{"conversationId":"g1","cwd":"/tmp/demo","workspacePaths":["/tmp/demo"],"toolCall":{"name":"mcp_github_create_issue","args":{"title":"bug"}}}`,
+	}
+	for _, raw := range cases {
+		ev := Parse("agy", "PreToolUse", raw)
+		if ev.Kind != ActionNone || !strings.Contains(ev.DefaultOut, `"allow"`) {
+			t.Fatalf("expected ActionNone+allow by default for AGY PreToolUse to avoid false positives, got %+v for %s", ev, raw)
+		}
+	}
+
+	// ask_question and ArtifactMetadata.RequestFeedback still emit attention notifications without blocking.
+	askRaw := `{"conversationId":"g1","cwd":"/tmp/demo","workspacePaths":["/tmp/demo"],"toolCall":{"name":"ask_question","args":{"questions":[{"question":"Proceed?","options":["Yes","No"]}]}}}`
+	evAsk := Parse("agy", "PreToolUse", askRaw)
+	if evAsk.Kind != ActionMessage || evAsk.Message.EventType != "attention" {
+		t.Fatalf("expected attention message for ask_question, got %+v", evAsk)
+	}
+
+	planRaw := `{"conversationId":"g1","cwd":"/tmp/demo","workspacePaths":["/tmp/demo"],"toolCall":{"name":"write_file","args":{"Path":"/tmp/plan.md","ArtifactMetadata":{"RequestFeedback":true,"Summary":"Plan ready"}}}}`
+	evPlan := Parse("agy", "PreToolUse", planRaw)
+	if evPlan.Kind != ActionMessage || evPlan.Message.EventType != "attention" {
+		t.Fatalf("expected attention message for ArtifactMetadata.RequestFeedback, got %+v", evPlan)
+	}
+}
+
+func TestAgyPreToolUseLegacyHeuristicOptIn(t *testing.T) {
+	t.Setenv("AI_AUDIT_AGY_PRETOOL_APPROVAL", "1")
+
 	// Sandboxed run_command (read-only / type-check) -> no approval needed, immediate allow
 	safe := `{"conversationId":"g1","cwd":"/tmp/demo","workspacePaths":["/tmp/demo"],"toolCall":{"name":"run_command","args":{"CommandLine":"ls -la && git status && npx vue-tsc --noEmit","BypassSandbox":false}}}`
 	evSafe := Parse("agy", "PreToolUse", safe)
@@ -50,14 +83,14 @@ func TestAgyPreToolUseFilteringAndDecisions(t *testing.T) {
 		t.Fatalf("expected ActionNone for sandboxed command, got %+v", evSafe)
 	}
 
-	// Sandboxed run_command containing git commit / git push -> MUST trigger approval even when BypassSandbox is false
+	// Sandboxed run_command containing git commit / git push -> triggers approval under opt-in
 	gitPushCmd := `{"conversationId":"g1","cwd":"/tmp/demo","workspacePaths":["/tmp/demo"],"toolCall":{"name":"run_command","args":{"CommandLine":"cd /tmp/demo/web && npx vue-tsc --noEmit && cd /tmp/demo && git add a.ts && git commit -m \"feat: test\" && git push","BypassSandbox":false}}}`
 	evGitPush := Parse("agy", "PreToolUse", gitPushCmd)
 	if evGitPush.Kind != ActionApproval {
 		t.Fatalf("expected ActionApproval for sandboxed git commit && git push, got %+v", evGitPush)
 	}
 
-	// Sandboxed high-risk command (rm -rf) -> MUST trigger high-risk approval even when BypassSandbox is false
+	// Sandboxed high-risk command (rm -rf) -> triggers high-risk approval under opt-in
 	rmRfCmd := `{"conversationId":"g1","cwd":"/tmp/demo","workspacePaths":["/tmp/demo"],"toolCall":{"name":"run_command","args":{"CommandLine":"rm -rf build/","BypassSandbox":false}}}`
 	evRmRf := Parse("agy", "PreToolUse", rmRfCmd)
 	if evRmRf.Kind != ActionApproval || evRmRf.Approval.RiskLevel != "high" {

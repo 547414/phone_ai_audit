@@ -19,6 +19,7 @@ class ApprovalActionReceiver : BroadcastReceiver() {
         val ACTION_DENY = "${BuildConfig.APPLICATION_ID}.ACTION_DENY"
         val ACTION_FALLBACK = "${BuildConfig.APPLICATION_ID}.ACTION_FALLBACK"
         const val EXTRA_APPROVAL_ID = "approval_id"
+        const val EXTRA_SCOPE = "scope"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -31,6 +32,7 @@ class ApprovalActionReceiver : BroadcastReceiver() {
             ACTION_FALLBACK -> "fallback"
             else -> return
         }
+        val scope = intent.getStringExtra(EXTRA_SCOPE)?.trim().orEmpty().ifBlank { "once" }
         val reason = RemoteInput.getResultsFromIntent(intent)
             ?.getCharSequence(AuditNotifier.KEY_DENY_REASON)
             ?.toString()
@@ -49,7 +51,7 @@ class ApprovalActionReceiver : BroadcastReceiver() {
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val res = AuditRepository.decideApproval(approvalId, decision, reason)
+                val res = AuditRepository.decideApproval(approvalId, decision, reason, scope)
                 val toastText = if (res.isSuccess) "审批$label" else "审批提交失败: ${res.exceptionOrNull()?.message}"
                 Handler(Looper.getMainLooper()).post {
                     Toast.makeText(appCtx, toastText, Toast.LENGTH_SHORT).show()

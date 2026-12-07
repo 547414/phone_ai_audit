@@ -1302,17 +1302,27 @@ func (d *Daemon) requestRemoteApproval(ctx context.Context, a proto.Approval, ti
 			if decidedBy == "" {
 				decidedBy = "mac_local"
 			}
+			scope := strings.TrimSpace(macRes.res.Scope)
+			if scope == "" {
+				if _, defOpt := proto.ExtractApprovalOptions(a.PayloadJSON); defOpt > 0 && macRes.res.Decision == "approved" {
+					scope = proto.FormatOptionScope(defOpt)
+				} else {
+					scope = "once"
+				}
+			}
 			d.sendJSON(map[string]any{
 				"type":        "approval.decide",
 				"approval_id": created.ID,
 				"decision":    macRes.res.Decision,
 				"reason":      macRes.res.Reason,
+				"scope":       scope,
 				"decided_by":  decidedBy,
 			})
 			return proto.Approval{
 				ID:             created.ID,
 				Status:         macRes.res.Decision,
 				DecisionReason: macRes.res.Reason,
+				DecisionScope:  scope,
 				DecidedBy:      decidedBy,
 			}, nil
 		case <-ctx.Done():
@@ -1327,14 +1337,19 @@ func (d *Daemon) requestRemoteApproval(ctx context.Context, a proto.Approval, ti
 			curSt := d.getSettings()
 			switch curSt.TimeoutAction {
 			case "approve":
+				scope := "once"
+				if _, defOpt := proto.ExtractApprovalOptions(a.PayloadJSON); defOpt > 0 {
+					scope = proto.FormatOptionScope(defOpt)
+				}
 				d.sendJSON(map[string]any{
 					"type":        "approval.decide",
 					"approval_id": created.ID,
 					"decision":    "approved",
 					"reason":      "审批超时，系统自动确认允许",
+					"scope":       scope,
 					"decided_by":  "system_timeout",
 				})
-				return proto.Approval{ID: created.ID, Status: "approved", DecisionReason: "审批超时，系统自动确认允许", DecidedBy: "system_timeout"}, nil
+				return proto.Approval{ID: created.ID, Status: "approved", DecisionReason: "审批超时，系统自动确认允许", DecisionScope: scope, DecidedBy: "system_timeout"}, nil
 			case "deny":
 				return proto.Approval{ID: created.ID, Status: "denied", DecisionReason: "审批超时，系统自动拒绝", DecidedBy: "system_timeout"}, nil
 			default:

@@ -118,19 +118,30 @@ object AuditNotifier {
         val leftMs = if (!isPaused && item.expiresAt > nowMs) item.expiresAt - nowMs else 0L
         val leftSec = if (leftMs > 0L) ((leftMs + 999L) / 1000L) else 0L
 
+        val allowOpts = item.allowOptions
+        val defOpt = item.defaultAllowOption
+        val hasMultiOptions = allowOpts.size >= 2
+
         val riskTag = if (item.isHighRisk) "【高危】" else ""
         val title = "$riskTag${agentDisplayName(item.agent)} 请求审批"
         val bigText = buildString {
             if (item.projectName.isNotBlank()) append("项目: ${item.projectName}\n")
             if (item.taskTitle.isNotBlank()) append("任务: ${item.taskTitle}\n")
             append(item.summary)
+            if (hasMultiOptions && defOpt != null) {
+                append("\n默认授权: ${defOpt.index}. ${defOpt.shortLabel}（点卡片可改选 1-${allowOpts.size}）")
+            }
             if (item.riskReasons.isNotEmpty()) {
                 append("\n风险: ${item.riskReasons.joinToString("；")}")
             }
             if (isPaused) {
                 append("\n状态: 输入中 · 倒计时已暂停")
             } else if (autoApproveOnTimeout && leftSec > 0L) {
-                append("\n超时提示: ${leftSec}s 内未操作将自动允许")
+                if (hasMultiOptions && defOpt != null) {
+                    append("\n超时提示: ${leftSec}s 内未操作将自动执行第${defOpt.index}项（${defOpt.shortLabel}）")
+                } else {
+                    append("\n超时提示: ${leftSec}s 内未操作将自动允许")
+                }
             }
         }
 
@@ -162,16 +173,19 @@ object AuditNotifier {
 
         // Allow action: runs silently in background via BroadcastReceiver without opening the App UI
         if (!item.isHighRisk || !highRiskRequireApp) {
+            val defaultScope = if (defOpt != null) "opt:${defOpt.index}" else "once"
+            val allowBtnText = if (hasMultiOptions && defOpt != null) "允许·${defOpt.compactButtonTag()}" else "允许"
             val allowIntent = Intent(context, ApprovalActionReceiver::class.java).apply {
                 setPackage(context.packageName)
                 action = ApprovalActionReceiver.ACTION_APPROVE
                 putExtra(ApprovalActionReceiver.EXTRA_APPROVAL_ID, item.id)
+                putExtra(ApprovalActionReceiver.EXTRA_SCOPE, defaultScope)
             }
             val allowPi = PendingIntent.getBroadcast(
                 context, notifId * 10 + 1, allowIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val allowAction = NotificationCompat.Action.Builder(0, "允许", allowPi)
+            val allowAction = NotificationCompat.Action.Builder(0, allowBtnText, allowPi)
                 .setShowsUserInterface(false)
                 .setAuthenticationRequired(false)
                 .build()

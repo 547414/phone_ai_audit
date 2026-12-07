@@ -22,6 +22,7 @@ var ErrUnavailable = errors.New("ai-audit-prompt binary not found")
 type Result struct {
 	Decision  string `json:"decision"`
 	Reason    string `json:"reason"`
+	Scope     string `json:"scope,omitempty"`
 	DecidedBy string `json:"decided_by,omitempty"`
 }
 
@@ -98,7 +99,8 @@ func ShowWithControl(ctx context.Context, a proto.Approval, timeoutSec int, time
 		timeoutAction = "approve"
 	}
 
-	payload, err := json.Marshal(map[string]any{
+	options, defaultOption := proto.ExtractApprovalOptions(a.PayloadJSON)
+	payloadMap := map[string]any{
 		"agent":          a.Agent,
 		"project_name":   a.ProjectName,
 		"task_title":     a.TaskTitle,
@@ -109,7 +111,12 @@ func ShowWithControl(ctx context.Context, a proto.Approval, timeoutSec int, time
 		"timeout_sec":    timeoutSec,
 		"timeout_action": timeoutAction,
 		"slot":           slot,
-	})
+	}
+	if len(options) > 0 {
+		payloadMap["options"] = options
+		payloadMap["default_option"] = defaultOption
+	}
+	payload, err := json.Marshal(payloadMap)
 	if err != nil {
 		return Result{}, err
 	}
@@ -172,6 +179,7 @@ func ShowWithControl(ctx context.Context, a proto.Approval, timeoutSec int, time
 				RemainingSec int    `json:"remaining_sec"`
 				Decision     string `json:"decision"`
 				Reason       string `json:"reason"`
+				Scope        string `json:"scope"`
 				DecidedBy    string `json:"decided_by"`
 			}
 			if err := json.Unmarshal([]byte(line), &msg); err != nil {
@@ -192,6 +200,7 @@ func ShowWithControl(ctx context.Context, a proto.Approval, timeoutSec int, time
 					finalRes = Result{
 						Decision:  msg.Decision,
 						Reason:    msg.Reason,
+						Scope:     msg.Scope,
 						DecidedBy: msg.DecidedBy,
 					}
 					hasRes = true

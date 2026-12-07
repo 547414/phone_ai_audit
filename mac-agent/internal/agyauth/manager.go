@@ -1217,7 +1217,7 @@ func tmuxColorEnvArgs() []string {
 	if termProg == "" {
 		termProg = "Apple_Terminal"
 	}
-	return []string{"-e", "COLORTERM=" + colorTerm, "-e", "TERM_PROGRAM=" + termProg}
+	return []string{"-e", "COLORTERM=" + colorTerm, "-e", "TERM_PROGRAM=" + termProg, "-e", term.ClaudeTmuxTrueColorEnv}
 }
 
 func tmuxBaseArgs() []string {

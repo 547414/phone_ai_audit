@@ -5,6 +5,20 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <link rel="stylesheet" href="xterm.css" />
   <style>
+    /* Bundled monospace font (DejaVu Sans Mono = the open-source base of macOS Menlo), so glyph
+       shapes/widths no longer depend on whatever fallback font the Android device happens to ship. */
+    @font-face {
+      font-family: "AuditTermMono";
+      src: url("fonts/DejaVuSansMono.ttf") format("truetype");
+      font-weight: 400;
+      font-style: normal;
+    }
+    @font-face {
+      font-family: "AuditTermMono";
+      src: url("fonts/DejaVuSansMono-Bold.ttf") format("truetype");
+      font-weight: 700;
+      font-style: normal;
+    }
     * { box-sizing: border-box; }
     html, body {
       margin: 0;
@@ -12,7 +26,7 @@
       width: 100vw;
       height: 100vh;
       overflow: hidden;
-      background: #000000;
+      background: #212734;
       touch-action: none;
     }
     #viewport-wrap {
@@ -25,7 +39,7 @@
       height: 100vh;
       overflow: auto;
       -webkit-overflow-scrolling: touch;
-      background: #000000;
+      background: #212734;
     }
     #terminal {
       display: inline-block;
@@ -58,10 +72,17 @@
   </div>
   <script src="xterm.js"></script>
   <script src="addon-fit.js"></script>
+  <script src="addon-webgl.js"></script>
   <script>
     const errEl = document.getElementById('err');
     const wrapEl = document.getElementById('viewport-wrap');
     const termEl = document.getElementById('terminal');
+
+    const FONT_FAMILY = '"AuditTermMono", "Droid Sans Mono", monospace';
+    // Match macOS Terminal.app (FontHeightSpacing = 1.0). Extra line height splits block-element
+    // pixel art (Claude / agy logos built from ▐▛▜▀▄█) into stripes under the DOM renderer.
+    const LINE_HEIGHT = 1.0;
+    let rendererMode = 'dom';
 
     function showErr(msg) {
       errEl.style.display = 'block';
@@ -71,28 +92,30 @@
       showErr(msg + ' (' + line + ')');
     };
 
+    // macOS Terminal.app built-in "Clear Dark" profile (the Mac-side default), converted to sRGB,
+    // so 16-color ANSI output (e.g. ESC[90m / ESC[94m) looks the same on phone and Mac.
     const DARK_THEME = {
-      background: '#000000',
-      foreground: '#F2F2F7',
+      background: '#212734',
+      foreground: '#E6E6E6',
       cursor: '#0A84FF',
-      cursorAccent: '#000000',
-      selectionBackground: '#264F78',
-      black: '#3A3A3C',
-      red: '#FF453A',
-      green: '#30D158',
-      yellow: '#FFD60A',
-      blue: '#0A84FF',
-      magenta: '#BF5AF2',
-      cyan: '#64D2FF',
-      white: '#E5E5EA',
-      brightBlack: '#636366',
-      brightRed: '#FF6961',
-      brightGreen: '#4CD964',
-      brightYellow: '#FFE620',
-      brightBlue: '#409CFF',
-      brightMagenta: '#DA8FFF',
-      brightCyan: '#70D7FF',
-      brightWhite: '#FFFFFF'
+      cursorAccent: '#212734',
+      selectionBackground: '#334E5E',
+      black: '#35424C',
+      red: '#B45648',
+      green: '#6CAA71',
+      yellow: '#C4AC62',
+      blue: '#6D96B4',
+      magenta: '#BD7BCD',
+      cyan: '#7CCBCD',
+      white: '#DEE5EB',
+      brightBlack: '#465C6D',
+      brightRed: '#DF6C5A',
+      brightGreen: '#79BE7E',
+      brightYellow: '#E5C872',
+      brightBlue: '#67B5ED',
+      brightMagenta: '#D389E5',
+      brightCyan: '#84DDE0',
+      brightWhite: '#E5EFF5'
     };
 
     const LIGHT_THEME = {
@@ -128,36 +151,80 @@
     let remoteRows = 35;
     let pendingChunks = [];
 
-    try {
-      const TermCtor = window.Terminal || (window.xterm && window.xterm.Terminal);
-      const FitCtor = (window.FitAddon && window.FitAddon.FitAddon) || window.FitAddon;
-      if (!TermCtor) throw new Error('xterm.js Terminal constructor missing');
-      if (!FitCtor) throw new Error('FitAddon constructor missing');
-
-      term = new TermCtor({
-        cursorBlink: true,
-        convertEol: false,
-        fontFamily: 'ui-monospace, Menlo, Monaco, Consolas, "Droid Sans Mono", monospace',
-        fontSize: 12,
-        lineHeight: 1.18,
-        scrollback: 5000,
-        cols: remoteCols,
-        rows: remoteRows,
-        theme: DARK_THEME
-      });
-
-      fitAddon = new FitCtor();
-      term.loadAddon(fitAddon);
-      term.open(termEl);
-
-      term.onData((data) => {
-        if (window.AndroidBridge && window.AndroidBridge.onInput) {
-          window.AndroidBridge.onInput(data);
-        }
-      });
-    } catch (e) {
-      showErr(e && e.message ? e.message : String(e));
+    // xterm measures the cell size once at open(); if the bundled font is not ready yet it would
+    // measure (and, under WebGL, rasterize the glyph atlas) with a fallback font. Local asset, so
+    // this resolves in a few ms; the timeout only guards against a broken font load.
+    function waitForTerminalFont() {
+      if (!document.fonts || typeof document.fonts.load !== 'function') return Promise.resolve();
+      const loads = Promise.all([
+        document.fonts.load('12px "AuditTermMono"'),
+        document.fonts.load('bold 12px "AuditTermMono"')
+      ]).catch(() => {});
+      const timeout = new Promise((resolve) => setTimeout(resolve, 1200));
+      return Promise.race([loads, timeout]);
     }
+
+    // WebGL renderer draws box-drawing / block elements (U+2500–U+259F) as exact cell-filling
+    // shapes (customGlyphs) instead of font glyphs, so ▐▛███▜▌ and ▀▄ half-block logos keep their
+    // shape. Falls back to the DOM renderer when WebGL2 is unavailable or the GPU context is lost.
+    function enableWebglRenderer() {
+      const WebglCtor = (window.WebglAddon && window.WebglAddon.WebglAddon) || window.WebglAddon;
+      if (!term || typeof WebglCtor !== 'function') return false;
+      try {
+        const webgl = new WebglCtor();
+        webgl.onContextLoss(() => {
+          try { webgl.dispose(); } catch (e) {}
+          rendererMode = 'dom';
+          setTimeout(() => applyLayout(false), 0);
+        });
+        term.loadAddon(webgl);
+        rendererMode = 'webgl';
+        return true;
+      } catch (e) {
+        rendererMode = 'dom';
+        return false;
+      }
+    }
+
+    function initTerminal() {
+      try {
+        const TermCtor = window.Terminal || (window.xterm && window.xterm.Terminal);
+        const FitCtor = (window.FitAddon && window.FitAddon.FitAddon) || window.FitAddon;
+        if (!TermCtor) throw new Error('xterm.js Terminal constructor missing');
+        if (!FitCtor) throw new Error('FitAddon constructor missing');
+
+        term = new TermCtor({
+          cursorBlink: true,
+          convertEol: false,
+          fontFamily: FONT_FAMILY,
+          fontSize: 12,
+          lineHeight: LINE_HEIGHT,
+          customGlyphs: true,
+          scrollback: 5000,
+          cols: remoteCols,
+          rows: remoteRows,
+          theme: DARK_THEME
+        });
+
+        fitAddon = new FitCtor();
+        term.loadAddon(fitAddon);
+        term.open(termEl);
+        enableWebglRenderer();
+
+        term.onData((data) => {
+          if (window.AndroidBridge && window.AndroidBridge.onInput) {
+            window.AndroidBridge.onInput(data);
+          }
+        });
+      } catch (e) {
+        showErr(e && e.message ? e.message : String(e));
+      }
+      startBootLayout();
+    }
+
+    window.getRendererMode = function() {
+      return rendererMode;
+    };
 
     function sendInputRaw(str) {
       if (window.AndroidBridge && window.AndroidBridge.onInput) {
@@ -174,7 +241,7 @@
           return { w: dims.css.cell.width, h: dims.css.cell.height };
         }
       } catch (e) {}
-      return { w: fs * 0.62, h: fs * 1.18 + 1.5 };
+      return { w: fs * 0.62, h: fs * 1.17 * LINE_HEIGHT + 1 };
     }
 
     function applyLayout(notifyRemote) {
@@ -359,7 +426,7 @@
     };
 
     window.setTheme = function(isDark) {
-      const bg = isDark ? '#000000' : '#FFFFFF';
+      const bg = isDark ? DARK_THEME.background : LIGHT_THEME.background;
       document.documentElement.style.background = bg;
       document.body.style.background = bg;
       wrapEl.style.background = bg;
@@ -423,12 +490,16 @@
       window.scrollToCursor();
     }, 50));
 
-    let tries = 0;
-    const bootTimer = setInterval(() => {
-      tries++;
-      applyLayout(false);
-      if (readySent || tries >= 20) clearInterval(bootTimer);
-    }, 60);
+    function startBootLayout() {
+      let tries = 0;
+      const bootTimer = setInterval(() => {
+        tries++;
+        applyLayout(false);
+        if (readySent || tries >= 20) clearInterval(bootTimer);
+      }, 60);
+    }
+
+    waitForTerminalFont().then(initTerminal, initTerminal);
   </script>
 </body>
 </html>

@@ -41,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -92,11 +93,11 @@ fun ApprovalsScreen(
     var denyReason by remember { mutableStateOf("") }
     var busyId by remember { mutableStateOf<String?>(null) }
 
-    fun submitDecision(item: ApprovalItem, decision: String, reason: String = "") {
+    fun submitDecision(item: ApprovalItem, decision: String, reason: String = "", decisionScope: String = "once") {
         val runAction = {
             busyId = item.id
             scope.launch {
-                val res = AuditRepository.decideApproval(item.id, decision, reason)
+                val res = AuditRepository.decideApproval(item.id, decision, reason, decisionScope)
                 busyId = null
                 AuditNotifier.cancelApproval(context, item.id)
                 res.onFailure { onShowSnack("提交失败: ${it.message}") }
@@ -168,7 +169,7 @@ fun ApprovalsScreen(
                         nowMs = nowMs,
                         busy = busyId == item.id,
                         autoApproveOnTimeout = autoApproveOnTimeout,
-                        onApprove = { submitDecision(item, "approved") },
+                        onApprove = { chosenScope -> submitDecision(item, "approved", decisionScope = chosenScope) },
                         onDeny = {
                             denyReason = ""
                             denyTarget = item
@@ -260,13 +261,18 @@ internal fun PendingApprovalCard(
     nowMs: Long,
     busy: Boolean,
     autoApproveOnTimeout: Boolean = true,
-    onApprove: () -> Unit,
+    onApprove: (scope: String) -> Unit,
     onDeny: () -> Unit,
     onFallback: () -> Unit,
     onOpenTerminal: () -> Unit
 ) {
     val p = LocalIosPalette.current
     var expanded by remember { mutableStateOf(false) }
+    val allowOptions = remember(item.payloadJson) { item.allowOptions }
+    val defaultOptionIndex = remember(item.payloadJson) { item.defaultOptionIndex }
+    var selectedOptionIndex by remember(item.id, defaultOptionIndex) { mutableIntStateOf(defaultOptionIndex) }
+    val selectedOption = allowOptions.firstOrNull { it.index == selectedOptionIndex }
+    val hasMultiOptions = allowOptions.size >= 2
     val isPaused = item.expiresAt == 0L
     val totalMs = (item.expiresAt - item.createdAt).coerceAtLeast(1000L)
     val leftMs = if (isPaused) totalMs else (item.expiresAt - nowMs).coerceAtLeast(0L)
@@ -281,6 +287,7 @@ internal fun PendingApprovalCard(
     val countdownText = when {
         isPaused && item.pausedRemainingSec > 0 -> "已暂停 (${item.pausedRemainingSec}s)"
         isPaused -> "输入中 · 已暂停"
+        autoApproveOnTimeout && hasMultiOptions && defaultOptionIndex > 0 -> "${leftSec}s 自动第${defaultOptionIndex}项"
         autoApproveOnTimeout -> "${leftSec}s 自动允许"
         else -> "${leftSec}s"
     }
@@ -426,10 +433,88 @@ internal fun PendingApprovalCard(
                 }
             }
 
+            if (hasMultiOptions) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "选择授权选项（默认最大权限）",
+                        color = p.secondaryLabel,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    allowOptions.forEach { opt ->
+                        val isSelected = opt.index == selectedOptionIndex
+                        val isDefault = opt.index == defaultOptionIndex
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = !busy) { selectedOptionIndex = opt.index },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSelected) p.green.copy(alpha = 0.12f) else p.codeBg,
+                            border = BorderStroke(
+                                width = if (isSelected) 1.2.dp else 0.5.dp,
+                                color = if (isSelected) p.green.copy(alpha = 0.8f) else p.separator.copy(alpha = 0.55f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (isSelected) "●" else "○",
+                                    color = if (isSelected) p.green else p.tertiaryLabel,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "${opt.index}. ${opt.shortLabel}",
+                                            color = p.label,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (isDefault) {
+                                            IosPillBadge("默认·最大权限", p.green)
+                                        }
+                                    }
+                                    if (opt.label.isNotBlank() && opt.label != opt.shortLabel) {
+                                        Text(
+                                            text = opt.label,
+                                            color = p.secondaryLabel,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            lineHeight = 14.sp,
+                                            maxLines = if (expanded) 4 else 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val approveLabel = when {
+                hasMultiOptions && selectedOption != null && item.isHighRisk -> "验证·${selectedOption.compactButtonTag()}"
+                hasMultiOptions && selectedOption != null -> "允许·${selectedOption.compactButtonTag()}"
+                item.isHighRisk -> "验证允许"
+                else -> "允许"
+            }
+            val approveScope = if (selectedOptionIndex > 0) "opt:$selectedOptionIndex" else "once"
+
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 IosButton(
-                    text = if (item.isHighRisk) "验证允许" else "允许",
-                    onClick = onApprove,
+                    text = approveLabel,
+                    onClick = { onApprove(approveScope) },
                     enabled = !busy,
                     containerColor = p.green,
                     icon = Icons.Default.Check,
@@ -469,7 +554,8 @@ internal fun PendingApprovalCard(
 @Composable
 internal fun HistoryApprovalRow(item: ApprovalItem, onClick: (() -> Unit)? = null) {
     val p = LocalIosPalette.current
-    val (label, color) = when {
+    val optTag = remember(item.payloadJson, item.decisionScope) { item.optionTagForScope(item.decisionScope) }
+    val baseLabelAndColor = when {
         item.status == "approved" && (item.decidedBy == "system_timeout" || item.decisionReason.contains("超时")) -> "超时自动允许" to p.green
         item.status == "approved" && item.decidedBy == "mac_local" -> "电脑已允许" to p.green
         item.status == "approved" -> "已允许" to p.green
@@ -479,6 +565,12 @@ internal fun HistoryApprovalRow(item: ApprovalItem, onClick: (() -> Unit)? = nul
         item.status == "canceled" -> "已取消" to p.secondaryLabel
         else -> item.status to p.secondaryLabel
     }
+    val label = if (item.status == "approved" && !optTag.isNullOrBlank()) {
+        "${baseLabelAndColor.first} · $optTag"
+    } else {
+        baseLabelAndColor.first
+    }
+    val color = baseLabelAndColor.second
     Column(
         modifier = Modifier
             .fillMaxWidth()

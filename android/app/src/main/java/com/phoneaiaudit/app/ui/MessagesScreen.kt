@@ -129,11 +129,11 @@ fun MessagesScreen(
         }
     }
 
-    fun submitDecision(item: ApprovalItem, decision: String, reason: String = "") {
+    fun submitDecision(item: ApprovalItem, decision: String, reason: String = "", decisionScope: String = "once") {
         val runAction = {
             busyId = item.id
             scope.launch {
-                val res = AuditRepository.decideApproval(item.id, decision, reason)
+                val res = AuditRepository.decideApproval(item.id, decision, reason, decisionScope)
                 busyId = null
                 AuditNotifier.cancelApproval(context, item.id)
                 res.onFailure { onShowSnack("提交失败: ${it.message}") }
@@ -245,7 +245,7 @@ fun MessagesScreen(
                             nowMs = nowMs,
                             busy = busyId == item.id,
                             autoApproveOnTimeout = autoApproveOnTimeout,
-                            onApprove = { submitDecision(item, "approved") },
+                            onApprove = { chosenScope -> submitDecision(item, "approved", decisionScope = chosenScope) },
                             onDeny = {
                                 denyReason = ""
                                 denyTarget = item

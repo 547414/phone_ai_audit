@@ -559,3 +559,15 @@ func TestRemoteSnapshotAndPrepareLaunch(t *testing.T) {
 		t.Fatalf("Keychain should remain untouched on invalid cwd")
 	}
 }
+
+func TestTmuxColorEnvArgsEnableClaudeTrueColor(t *testing.T) {
+	t.Setenv("COLORTERM", "")
+	t.Setenv("TERM_PROGRAM", "")
+
+	got := strings.Join(tmuxColorEnvArgs(), " ")
+	for _, want := range []string{"-e COLORTERM=truecolor", "-e TERM_PROGRAM=Apple_Terminal", "-e CLAUDE_CODE_TMUX_TRUECOLOR=1"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in tmux env args, got %q", want, got)
+		}
+	}
+}

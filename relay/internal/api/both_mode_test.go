@@ -86,12 +86,13 @@ func TestBothModeAndMacLocalDecision(t *testing.T) {
 		t.Fatal("did not receive approval.ack")
 	}
 
-	// 4. Mac decides locally via approval.decide -> Android app must receive approval.updated with decided_by=mac_local
+	// 4. Mac decides locally via approval.decide with explicit option scope -> Android app must receive approval.updated with decided_by=mac_local and decision_scope=opt:3
 	if err := macConn.WriteJSON(map[string]any{
 		"type":        "approval.decide",
 		"approval_id": approvalID,
 		"decision":    model.StatusApproved,
 		"reason":      "",
+		"scope":       "opt:3",
 	}); err != nil {
 		t.Fatalf("write approval.decide: %v", err)
 	}
@@ -109,7 +110,7 @@ func TestBothModeAndMacLocalDecision(t *testing.T) {
 			Approval model.Approval `json:"approval"`
 		}
 		if json.Unmarshal(raw, &env) == nil && env.Type == "approval.updated" && env.Approval.ID == approvalID {
-			if env.Approval.Status != model.StatusApproved || env.Approval.DecidedBy != "mac_local" {
+			if env.Approval.Status != model.StatusApproved || env.Approval.DecidedBy != "mac_local" || env.Approval.DecisionScope != "opt:3" {
 				t.Fatalf("unexpected approval.updated payload: %+v", env.Approval)
 			}
 			gotUpdated = true

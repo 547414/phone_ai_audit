@@ -373,6 +373,45 @@ func parseAgy(event, raw string, data map[string]any, tmuxSess string) ParsedEve
 		}
 	}
 
+	if toolName == "write_file" || toolName == "edit_file" || toolName == "write_to_file" || toolName == "replace_file_content" || toolName == "multi_replace_file_content" || toolName == "delete_file" || toolName == "remove_file" || toolName == "move_file" || toolName == "rename_file" || toolName == "apply_patch" {
+		if am, ok := args["ArtifactMetadata"].(map[string]any); ok {
+			if rf, _ := am["RequestFeedback"].(bool); rf {
+				target := strArg(args, "Path", "TargetFile", "path", "file_path")
+				name := filepath.Base(target)
+				sum := oneLine(strVal(am, "Summary"), 160)
+				body := name
+				if sum != "" {
+					body = name + " - " + sum
+				}
+				return ParsedEvent{
+					Kind:       ActionMessage,
+					DefaultOut: "{\"decision\":\"allow\"}\n",
+					Message: proto.Message{
+						Agent:       "agy",
+						EventType:   "attention",
+						Priority:    "high",
+						Title:       "Antigravity 待确认方案",
+						Body:        body,
+						TaskTitle:   title,
+						ProjectName: proj,
+						TmuxSession: tmuxSess,
+					},
+				}
+			}
+		}
+	}
+
+	// By default, do NOT hijack AGY PreToolUse with heuristic approval popups.
+	// AGY's PreToolUse fires BEFORE AGY's own permission engine (auto-mode classifier,
+	// terminal sandbox, and settings.json allowlist). Guessing here causes false-positive
+	// popups when AGY would silently auto-approve, and prevents showing AGY's real 1/2/3/4
+	// choices (e.g. "Persist to settings.json"). Instead, delegate to AGY's native permission
+	// engine and let `agywatch` intercept only genuine live terminal permission prompts.
+	// Set AI_AUDIT_AGY_PRETOOL_APPROVAL=1 only if you explicitly want legacy heuristic interception.
+	if os.Getenv("AI_AUDIT_AGY_PRETOOL_APPROVAL") != "1" {
+		return ParsedEvent{Kind: ActionNone, DefaultOut: "{\"decision\":\"allow\"}\n"}
+	}
+
 	if toolName == "run_command" {
 		bypass := boolArg(args, "BypassSandbox", "bypassSandbox", "bypass_sandbox")
 		cmdLine := strArg(args, "CommandLine", "commandLine", "command", "cmd")
@@ -437,32 +476,6 @@ func parseAgy(event, raw string, data map[string]any, tmuxSess string) ParsedEve
 	}
 
 	if toolName == "write_file" || toolName == "edit_file" || toolName == "write_to_file" || toolName == "replace_file_content" || toolName == "multi_replace_file_content" || toolName == "delete_file" || toolName == "remove_file" || toolName == "move_file" || toolName == "rename_file" || toolName == "apply_patch" {
-		if am, ok := args["ArtifactMetadata"].(map[string]any); ok {
-			if rf, _ := am["RequestFeedback"].(bool); rf {
-				target := strArg(args, "Path", "TargetFile", "path", "file_path")
-				name := filepath.Base(target)
-				sum := oneLine(strVal(am, "Summary"), 160)
-				body := name
-				if sum != "" {
-					body = name + " - " + sum
-				}
-				return ParsedEvent{
-					Kind:       ActionMessage,
-					DefaultOut: "{\"decision\":\"allow\"}\n",
-					Message: proto.Message{
-						Agent:       "agy",
-						EventType:   "attention",
-						Priority:    "high",
-						Title:       "Antigravity 待确认方案",
-						Body:        body,
-						TaskTitle:   title,
-						ProjectName: proj,
-						TmuxSession: tmuxSess,
-					},
-				}
-			}
-		}
-
 		target := strArg(args, "Path", "TargetFile", "Destination", "dst", "path", "file_path")
 		allowedRoots := append([]string(nil), roots...)
 		if artDir := strVal(data, "artifactDirectoryPath"); artDir != "" {

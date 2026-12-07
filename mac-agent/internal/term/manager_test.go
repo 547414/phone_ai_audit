@@ -34,6 +34,27 @@ func TestEnrichedEnvDefaultsTrueColorAndAppleTerminal(t *testing.T) {
 	if m["TERM_PROGRAM"] != "Apple_Terminal" {
 		t.Fatalf("expected TERM_PROGRAM=Apple_Terminal, got %q", m["TERM_PROGRAM"])
 	}
+	if m["CLAUDE_CODE_TMUX_TRUECOLOR"] != "1" {
+		t.Fatalf("expected CLAUDE_CODE_TMUX_TRUECOLOR=1, got %q", m["CLAUDE_CODE_TMUX_TRUECOLOR"])
+	}
+}
+
+func TestEnrichedEnvPreservesExplicitClaudeTrueColorAndDedupes(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_TMUX_TRUECOLOR", "yes")
+
+	env := enrichedEnv()
+	count := 0
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "CLAUDE_CODE_TMUX_TRUECOLOR=") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected exactly one CLAUDE_CODE_TMUX_TRUECOLOR entry, got %d", count)
+	}
+	if m := envToMap(env); m["CLAUDE_CODE_TMUX_TRUECOLOR"] != "yes" {
+		t.Fatalf("expected preserved CLAUDE_CODE_TMUX_TRUECOLOR=yes, got %q", m["CLAUDE_CODE_TMUX_TRUECOLOR"])
+	}
 }
 
 func TestEnrichedEnvPreservesExistingColorAndTermProgram(t *testing.T) {

@@ -232,6 +232,8 @@ cat > "$PLIST_PATH" <<EOF
     <string>truecolor</string>
     <key>TERM_PROGRAM</key>
     <string>Apple_Terminal</string>
+    <key>CLAUDE_CODE_TMUX_TRUECOLOR</key>
+    <string>1</string>
     <key>AI_AUDIT_CONFIG</key>
     <string>${MAC_CFG}</string>
     <key>AI_AUDIT_WEB_ADDR</key>

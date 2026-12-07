@@ -275,13 +275,18 @@ object AuditRepository {
         }
     }
 
-    suspend fun decideApproval(id: String, decision: String, reason: String = ""): Result<ApprovalItem> =
+    suspend fun decideApproval(
+        id: String,
+        decision: String,
+        reason: String = "",
+        scope: String = "once"
+    ): Result<ApprovalItem> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val payload = JSONObject().apply {
                     put("decision", decision)
                     if (reason.isNotBlank()) put("reason", reason.trim())
-                    put("scope", "once")
+                    put("scope", scope.ifBlank { "once" })
                 }
                 val req = authedRequest("/api/v1/approvals/$id/decide")
                     .post(payload.toString().toRequestBody(jsonMedia))

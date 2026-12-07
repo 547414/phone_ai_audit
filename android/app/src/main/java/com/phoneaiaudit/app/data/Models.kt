@@ -9,6 +9,20 @@ enum class ConnectionState {
     CONNECTED
 }
 
+data class ApprovalOption(
+    val index: Int,
+    val label: String,
+    val shortLabel: String,
+    val kind: String
+) {
+    fun compactButtonTag(): String = when (kind.lowercase()) {
+        "persist" -> "永久($index)"
+        "session" -> "会话($index)"
+        "once" -> "单次($index)"
+        else -> "第${index}项"
+    }
+}
+
 data class ApprovalItem(
     val id: String,
     val agent: String,
@@ -33,6 +47,64 @@ data class ApprovalItem(
 ) {
     val isHighRisk: Boolean get() = riskLevel.equals("high", ignoreCase = true)
     val isPending: Boolean get() = status == "pending"
+
+    val allowOptions: List<ApprovalOption>
+        get() {
+            if (payloadJson.isBlank()) return emptyList()
+            return runCatching {
+                val obj = JSONObject(payloadJson)
+                val arr = obj.optJSONArray("options") ?: return@runCatching emptyList()
+                val out = mutableListOf<ApprovalOption>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val idx = o.optInt("index", 0)
+                    val kind = o.optString("kind", "allow")
+                    if (idx <= 0 || kind.equals("deny", ignoreCase = true)) continue
+                    val label = o.optString("label").trim()
+                    val shortLabel = o.optString("short_label").trim().ifBlank { label }
+                    out.add(ApprovalOption(index = idx, label = label, shortLabel = shortLabel, kind = kind))
+                }
+                out
+            }.getOrDefault(emptyList())
+        }
+
+    val defaultOptionIndex: Int
+        get() {
+            val opts = allowOptions
+            if (opts.isEmpty()) return 0
+            val hint = runCatching {
+                JSONObject(payloadJson).optInt("default_option", 0)
+            }.getOrDefault(0)
+            if (hint > 0 && opts.any { it.index == hint }) {
+                return hint
+            }
+            return opts.maxWithOrNull(
+                compareBy<ApprovalOption>(
+                    {
+                        when (it.kind.lowercase()) {
+                            "persist" -> 3
+                            "session" -> 2
+                            else -> 1
+                        }
+                    },
+                    { it.index }
+                )
+            )?.index ?: opts.first().index
+        }
+
+    val defaultAllowOption: ApprovalOption?
+        get() {
+            val idx = defaultOptionIndex
+            return allowOptions.firstOrNull { it.index == idx }
+        }
+
+    fun optionTagForScope(scope: String): String? {
+        val s = scope.trim().lowercase()
+        if (!s.startsWith("opt:")) return null
+        val idx = s.removePrefix("opt:").toIntOrNull() ?: return null
+        val matched = allowOptions.firstOrNull { it.index == idx }
+        return matched?.compactButtonTag() ?: "第${idx}项"
+    }
 
     fun extractTargetFilePath(): String? {
         if (payloadJson.isBlank()) return null

@@ -604,7 +604,8 @@ fun TerminalScreen(
     }
     val displayTitle = matchedSession?.note?.takeIf { it.isNotBlank() } ?: headerLabel
 
-    val termBg = if (p.isDark) Color(0xFF000000) else Color(0xFFFFFFFF)
+    // Dark terminal background mirrors macOS Terminal.app "Clear Dark" profile (see assets/terminal/index.html DARK_THEME)
+    val termBg = if (p.isDark) Color(0xFF212734) else Color(0xFFFFFFFF)
     val barBg = p.tabBarBg
     val chipBg = p.secondaryFill
 
@@ -702,7 +703,7 @@ fun TerminalScreen(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
-                        setBackgroundColor(if (p.isDark) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+                        setBackgroundColor(if (p.isDark) 0xFF212734.toInt() else android.graphics.Color.WHITE)
                         webChromeClient = WebChromeClient()
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true

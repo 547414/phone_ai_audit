@@ -103,6 +103,12 @@ func FindTmux() string {
 	return ""
 }
 
+// ClaudeTmuxTrueColorEnv opts Claude Code out of its built-in "clamp to 256 colors inside
+// tmux/screen" rule. Our tmux.conf declares RGB for xterm-256color clients, so 24-bit color
+// reaches both Terminal.app and the phone; without this Claude's brand orange rgb(215,119,87)
+// is downsampled to xterm-256 #174 (#d78787) and looks pink compared with a non-tmux terminal.
+const ClaudeTmuxTrueColorEnv = "CLAUDE_CODE_TMUX_TRUECOLOR=1"
+
 func enrichedEnv() []string {
 	home, _ := os.UserHomeDir()
 	extraPath := strings.Join([]string{
@@ -116,10 +122,11 @@ func enrichedEnv() []string {
 		"/sbin",
 	}, ":")
 	env := os.Environ()
-	out := make([]string, 0, len(env)+6)
+	out := make([]string, 0, len(env)+7)
 	hasPath := false
 	hasColorTerm := false
 	hasTermProgram := false
+	hasClaudeTrueColor := false
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "PATH=") {
 			out = append(out, "PATH="+extraPath+":"+strings.TrimPrefix(kv, "PATH="))
@@ -136,6 +143,11 @@ func enrichedEnv() []string {
 				out = append(out, kv)
 				hasTermProgram = true
 			}
+		} else if strings.HasPrefix(kv, "CLAUDE_CODE_TMUX_TRUECOLOR=") {
+			if strings.TrimSpace(strings.TrimPrefix(kv, "CLAUDE_CODE_TMUX_TRUECOLOR=")) != "" {
+				out = append(out, kv)
+				hasClaudeTrueColor = true
+			}
 		} else {
 			out = append(out, kv)
 		}
@@ -149,6 +161,9 @@ func enrichedEnv() []string {
 	}
 	if !hasTermProgram {
 		out = append(out, "TERM_PROGRAM=Apple_Terminal")
+	}
+	if !hasClaudeTrueColor {
+		out = append(out, ClaudeTmuxTrueColorEnv)
 	}
 	return out
 }
@@ -297,10 +312,48 @@ func ListTmuxSessions() []proto.TmuxSession {
 type AgyPane struct {
 	SessionName string
 	PaneID      string
+	PaneTTY     string
 	Command     string
 	Cwd         string
 	ProjectName string
 	Title       string
+}
+
+// ListTmuxTTYs returns all TTY device paths belonging to tmux (both attached client TTYs
+// and internal pane TTYs) so native Terminal.app / iTerm2 watchers never duplicate tmux sessions.
+func ListTmuxTTYs() map[string]bool {
+	ttys := make(map[string]bool)
+	tmuxBin := FindTmux()
+	if tmuxBin == "" {
+		return ttys
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+
+	baseArgs := []string{}
+	if sock := findTmuxSocket(); sock != "" {
+		baseArgs = append(baseArgs, "-S", sock)
+	}
+	for _, spec := range [][]string{
+		{"list-clients", "-F", "#{client_tty}"},
+		{"list-panes", "-a", "-F", "#{pane_tty}"},
+	} {
+		args := append(append([]string{}, baseArgs...), spec...)
+		cmd := exec.CommandContext(ctx, tmuxBin, args...)
+		cmd.Env = enrichedEnv()
+		out, err := cmd.Output()
+		if err != nil {
+			continue
+		}
+		for _, ln := range strings.Split(string(out), "\n") {
+			t := strings.TrimSpace(ln)
+			if t != "" {
+				ttys[t] = true
+				ttys[strings.TrimPrefix(t, "/dev/")] = true
+			}
+		}
+	}
+	return ttys
 }
 
 func ListAgyPanes() []AgyPane {
@@ -319,6 +372,7 @@ func ListAgyPanes() []AgyPane {
 		"#{pane_current_path}",
 		"#{pane_pid}",
 		"#{pane_title}",
+		"#{pane_tty}",
 	}, sep)
 
 	args := []string{}
@@ -334,6 +388,7 @@ func ListAgyPanes() []AgyPane {
 		return nil
 	}
 
+	psTree := snapshotProcessTree()
 	var panes []AgyPane
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
 		if line == "" {
@@ -344,7 +399,11 @@ func ListAgyPanes() []AgyPane {
 			continue
 		}
 		sessName, paneID, curCmd, cwd, panePid, paneTitle := parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
-		if detectAgent(sessName, curCmd, paneTitle, panePid) != "agy" {
+		paneTTY := ""
+		if len(parts) >= 7 {
+			paneTTY = strings.TrimSpace(parts[6])
+		}
+		if detectAgentWithTree(sessName, curCmd, paneTitle, panePid, psTree) != "agy" {
 			continue
 		}
 		proj := filepath.Base(cwd)
@@ -354,6 +413,7 @@ func ListAgyPanes() []AgyPane {
 		panes = append(panes, AgyPane{
 			SessionName: sessName,
 			PaneID:      paneID,
+			PaneTTY:     paneTTY,
 			Command:     curCmd,
 			Cwd:         cwd,
 			ProjectName: proj,
@@ -412,32 +472,137 @@ func SendPaneKeys(paneID string, keys ...string) error {
 	return cmd.Run()
 }
 
+type procNode struct {
+	pid  string
+	ppid string
+	cmd  string
+}
+
+type procTree struct {
+	children map[string][]procNode
+}
+
+func snapshotProcessTree() *procTree {
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/bin/ps", "-eo", "pid=,ppid=,args=").Output()
+	if err != nil {
+		return nil
+	}
+	tree := &procTree{children: make(map[string][]procNode)}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		node := procNode{
+			pid:  fields[0],
+			ppid: fields[1],
+			cmd:  strings.ToLower(strings.Join(fields[2:], " ")),
+		}
+		tree.children[node.ppid] = append(tree.children[node.ppid], node)
+	}
+	return tree
+}
+
+func (t *procTree) detectDescendantAgent(rootPID string) string {
+	if t == nil || rootPID == "" {
+		return ""
+	}
+	queue := []string{rootPID}
+	visited := map[string]bool{rootPID: true}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, child := range t.children[cur] {
+			if a := matchAgentCommand(child.cmd); a != "" {
+				return a
+			}
+			if !visited[child.pid] {
+				visited[child.pid] = true
+				queue = append(queue, child.pid)
+			}
+		}
+	}
+	return ""
+}
+
+func matchAgentCommand(s string) string {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return ""
+	}
+	// Match exact executable token or basename first to avoid false matches on folder names.
+	first := low
+	if idx := strings.IndexAny(low, " \t"); idx > 0 {
+		first = low[:idx]
+	}
+	base := filepath.Base(first)
+	switch {
+	case base == "agy" || strings.HasPrefix(base, "antigravity"):
+		return "agy"
+	case base == "claude" || strings.HasPrefix(base, "claude-"):
+		return "claude"
+	case base == "codex" || strings.HasPrefix(base, "codex-"):
+		return "codex"
+	}
+	// Check wrapped commands like "node .../claude" or "zsh -lc agy".
+	if strings.Contains(low, "/agy") || strings.Contains(low, "antigravity-cli") {
+		return "agy"
+	}
+	if strings.Contains(low, "/claude") || strings.Contains(low, "claude-code") {
+		return "claude"
+	}
+	if strings.Contains(low, "/codex") {
+		return "codex"
+	}
+	return ""
+}
+
 func detectAgent(sessionName, curCmd, paneTitle, panePid string) string {
-	combined := strings.ToLower(sessionName + " " + curCmd + " " + paneTitle)
+	return detectAgentWithTree(sessionName, curCmd, paneTitle, panePid, nil)
+}
+
+func detectAgentWithTree(sessionName, curCmd, paneTitle, panePid string, psTree *procTree) string {
+	// 1. Live foreground command has highest authority (prevents folder names like "claude-demo" overriding agy).
+	if a := matchAgentCommand(curCmd); a != "" {
+		return a
+	}
+	// 2. Descendant process tree (handles wrapper shells and grandchild agy/claude/codex processes).
+	if panePid != "" {
+		if psTree != nil {
+			if a := psTree.detectDescendantAgent(panePid); a != "" {
+				return a
+			}
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			if out, err := exec.CommandContext(ctx, "/usr/bin/pgrep", "-P", panePid, "-l").Output(); err == nil {
+				for _, line := range strings.Split(string(out), "\n") {
+					fields := strings.Fields(line)
+					if len(fields) >= 2 {
+						if a := matchAgentCommand(strings.Join(fields[1:], " ")); a != "" {
+							return a
+						}
+					}
+				}
+			}
+		}
+	}
+	// 3. Fallback to session name / pane title metadata.
+	combined := strings.ToLower(sessionName + " " + paneTitle)
+	if strings.Contains(combined, "agy") || strings.Contains(combined, "antigravity") {
+		return "agy"
+	}
 	if strings.Contains(combined, "claude") {
 		return "claude"
 	}
 	if strings.Contains(combined, "codex") {
 		return "codex"
-	}
-	if strings.Contains(combined, "agy") || strings.Contains(combined, "antigravity") {
-		return "agy"
-	}
-	if panePid != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-		defer cancel()
-		if out, err := exec.CommandContext(ctx, "/usr/bin/pgrep", "-P", panePid, "-l").Output(); err == nil {
-			child := strings.ToLower(string(out))
-			if strings.Contains(child, "claude") {
-				return "claude"
-			}
-			if strings.Contains(child, "codex") {
-				return "codex"
-			}
-			if strings.Contains(child, "agy") {
-				return "agy"
-			}
-		}
 	}
 	return ""
 }
@@ -613,6 +778,7 @@ func (m *Manager) OpenWithOptions(req OpenRequest) (OpenResult, error) {
 				"new-session", "-A", "-s", sessName, "-c", cwd,
 				"-e", "COLORTERM=truecolor",
 				"-e", "TERM_PROGRAM=Apple_Terminal",
+				"-e", ClaudeTmuxTrueColorEnv,
 			)
 			if strings.TrimSpace(req.ShellCommand) != "" {
 				args = append(args, "--", "/bin/zsh", "-lc", req.ShellCommand)

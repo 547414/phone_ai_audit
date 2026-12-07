@@ -59,7 +59,7 @@ func TestPromptDecisionAndContextCancellation(t *testing.T) {
 
 	// 3. Mock prompt emitting live pause/resume events with remaining_sec before final decision
 	pauseBin := filepath.Join(dir, "mock-prompt-pause")
-	pauseScript := "#!/bin/sh\ncat >/dev/null\necho '{\"event\":\"pause\",\"remaining_sec\":11}'\nsleep 0.05\necho '{\"event\":\"resume\",\"remaining_sec\":11}'\necho '{\"decision\":\"denied\",\"reason\":\"等等\",\"decided_by\":\"mac_local\"}'\n"
+	pauseScript := "#!/bin/sh\ncat >" + stdinFile + "\necho '{\"event\":\"pause\",\"remaining_sec\":11}'\nsleep 0.05\necho '{\"event\":\"resume\",\"remaining_sec\":11}'\necho '{\"decision\":\"approved\",\"reason\":\"\",\"scope\":\"opt:3\",\"decided_by\":\"mac_local\"}'\n"
 	if err := os.WriteFile(pauseBin, []byte(pauseScript), 0o755); err != nil {
 		t.Fatalf("write pause script: %v", err)
 	}
@@ -70,7 +70,8 @@ func TestPromptDecisionAndContextCancellation(t *testing.T) {
 		rem    int
 	}
 	var holdEvents []holdEv
-	res3, err := ShowWithControl(context.Background(), proto.Approval{Agent: "agy", Summary: "rm -rf /tmp/x"}, 15, "approve", Control{
+	payloadWithOpts := `{"options":[{"index":1,"label":"Yes, run command","short_label":"仅本次允许","kind":"once"},{"index":3,"label":"Yes, and always allow (Persist to settings.json)","short_label":"永久允许 (settings.json)","kind":"persist"}],"default_option":3}`
+	res3, err := ShowWithControl(context.Background(), proto.Approval{Agent: "agy", Summary: "ssh prod", PayloadJSON: payloadWithOpts}, 15, "approve", Control{
 		OnHold: func(paused bool, remainingSec int) {
 			holdEvents = append(holdEvents, holdEv{paused: paused, rem: remainingSec})
 		},
@@ -78,8 +79,12 @@ func TestPromptDecisionAndContextCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ShowWithControl failed: %v", err)
 	}
-	if res3.Decision != "denied" || res3.Reason != "等等" {
-		t.Fatalf("unexpected pause result: %+v", res3)
+	if res3.Decision != "approved" || res3.Scope != "opt:3" {
+		t.Fatalf("unexpected pause/scope result: %+v", res3)
+	}
+	optStdin, _ := os.ReadFile(stdinFile)
+	if !containsSubstr(string(optStdin), `"default_option":3`) || !containsSubstr(string(optStdin), `Persist to settings.json`) {
+		t.Fatalf("expected options and default_option forwarded to prompt stdin, got %s", string(optStdin))
 	}
 	if len(holdEvents) != 2 || !holdEvents[0].paused || holdEvents[0].rem != 11 || holdEvents[1].paused || holdEvents[1].rem != 11 {
 		t.Fatalf("expected [{true 11}, {false 11}] hold events, got %+v", holdEvents)

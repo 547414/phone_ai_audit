@@ -1,5 +1,101 @@
 package proto
 
+import (
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+type ApprovalOption struct {
+	Index      int    `json:"index"`
+	Label      string `json:"label"`
+	ShortLabel string `json:"short_label"`
+	Kind       string `json:"kind"` // "once" | "session" | "persist" | "allow" | "deny"
+}
+
+func FormatOptionScope(index int) string {
+	if index <= 0 {
+		return "once"
+	}
+	return fmt.Sprintf("opt:%d", index)
+}
+
+func ParseOptionScope(scope string) (int, bool) {
+	s := strings.TrimSpace(strings.ToLower(scope))
+	if !strings.HasPrefix(s, "opt:") {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(s, "opt:"))
+	if err != nil || n <= 0 || n > 9 {
+		return 0, false
+	}
+	return n, true
+}
+
+func OptionPermissionRank(kind string) int {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "persist":
+		return 3
+	case "session":
+		return 2
+	case "allow", "once":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// ResolveDefaultOption returns the highest-permission non-deny option index.
+// If hint matches a valid non-deny option, hint is returned.
+func ResolveDefaultOption(options []ApprovalOption, hint int) int {
+	if hint > 0 {
+		for _, o := range options {
+			if o.Index == hint && o.Kind != "deny" {
+				return o.Index
+			}
+		}
+	}
+	bestIdx := 0
+	bestRank := -1
+	for _, o := range options {
+		if o.Kind == "deny" || o.Index <= 0 {
+			continue
+		}
+		rank := OptionPermissionRank(o.Kind)
+		if rank > bestRank || (rank == bestRank && o.Index > bestIdx) {
+			bestRank = rank
+			bestIdx = o.Index
+		}
+	}
+	return bestIdx
+}
+
+// ExtractApprovalOptions extracts structured interactive choices (if any) from Approval.PayloadJSON.
+func ExtractApprovalOptions(payloadJSON string) ([]ApprovalOption, int) {
+	if strings.TrimSpace(payloadJSON) == "" {
+		return nil, 0
+	}
+	var obj struct {
+		Options       []ApprovalOption `json:"options"`
+		DefaultOption int              `json:"default_option"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &obj); err != nil || len(obj.Options) == 0 {
+		return nil, 0
+	}
+	allow := make([]ApprovalOption, 0, len(obj.Options))
+	for _, o := range obj.Options {
+		if o.Index <= 0 || strings.EqualFold(o.Kind, "deny") {
+			continue
+		}
+		allow = append(allow, o)
+	}
+	if len(allow) == 0 {
+		return nil, 0
+	}
+	return allow, ResolveDefaultOption(allow, obj.DefaultOption)
+}
+
 type Approval struct {
 	ID             string   `json:"id,omitempty"`
 	Agent          string   `json:"agent"`

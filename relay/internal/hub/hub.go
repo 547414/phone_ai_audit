@@ -1126,6 +1126,7 @@ func (h *Hub) handleMacText(ctx context.Context, mac *wsClient, data []byte) {
 		TimeoutSec    int                 `json:"timeout_sec"`
 		ApprovalID    string              `json:"approval_id"`
 		Decision      string              `json:"decision"`
+		Scope         string              `json:"scope"`
 		DecidedBy     string              `json:"decided_by"`
 		Paused        bool                `json:"paused"`
 		ResumeSec     int                 `json:"resume_sec"`
@@ -1198,7 +1199,11 @@ func (h *Hub) handleMacText(ctx context.Context, mac *wsClient, data []byte) {
 			if decidedBy == "" {
 				decidedBy = "mac_local"
 			}
-			_, _ = h.DecideApproval(ctx, env.ApprovalID, env.Decision, env.Reason, "once", decidedBy)
+			scope := strings.TrimSpace(env.Scope)
+			if scope == "" {
+				scope = "once"
+			}
+			_, _ = h.DecideApproval(ctx, env.ApprovalID, env.Decision, env.Reason, scope, decidedBy)
 		}
 	case "approval.hold":
 		if env.ApprovalID != "" {
